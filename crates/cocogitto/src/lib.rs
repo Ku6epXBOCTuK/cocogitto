@@ -345,10 +345,9 @@ mod config_path_test {
     }
 }
 
-#[cfg(test)]
-mod test {
+#[cfg(all(test, windows))]
+mod windows_shell_test {
     #[test]
-    #[cfg(windows)]
     fn windows_shell_is_resolved_from_git() {
         // Arrange
         let sh = super::windows_shell();
