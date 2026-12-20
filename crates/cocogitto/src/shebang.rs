@@ -1,5 +1,7 @@
 #[cfg(any(windows, test))]
 use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{self, BufRead, Read, Seek, SeekFrom};
 use std::path::Path;
 #[cfg(windows)]
 use std::path::PathBuf;
@@ -8,6 +10,8 @@ use std::process::Command;
 #[cfg(windows)]
 use once_cell::sync::Lazy;
 
+use crate::git::error::Git2Error;
+
 #[cfg(any(windows, test))]
 struct Shebang {
     interpreter: String,
@@ -15,11 +19,29 @@ struct Shebang {
 }
 
 #[cfg(any(windows, test))]
-fn parse_shebang(first_line: &str) -> Option<Shebang> {
-    let line = first_line.strip_prefix("#!")?.trim();
-    let mut parts = line.split_whitespace();
-    let interpreter = parts.next()?;
-    let args = parts.map(str::to_owned).collect::<Vec<_>>();
+fn parse_shebang(first_line: &str) -> Result<Option<Shebang>, Git2Error> {
+    let Some(line) = first_line.strip_prefix("#!") else {
+        return Ok(None);
+    };
+    parse_shebang_line(line.trim())
+        .map(Some)
+        .ok_or_else(|| Git2Error::GitHookInvalidShebang(first_line.trim_end().to_owned()))
+}
+
+#[cfg(any(windows, test))]
+fn parse_shebang_line(line: &str) -> Option<Shebang> {
+    if line.is_empty() {
+        return None;
+    }
+    let (interpreter, rest) = match line.split_once(|character: char| character.is_whitespace()) {
+        Some((interpreter, rest)) => (interpreter, rest.trim_start()),
+        None => (line, ""),
+    };
+    let args = if rest.is_empty() {
+        Vec::new()
+    } else {
+        split_shebang_args(rest)?
+    };
 
     if interpreter_name(interpreter).eq_ignore_ascii_case("env") {
         return parse_env_shebang(args);
@@ -32,6 +54,11 @@ fn parse_shebang(first_line: &str) -> Option<Shebang> {
 }
 
 #[cfg(any(windows, test))]
+fn split_shebang_args(value: &str) -> Option<Vec<String>> {
+    shell_words::split(value).ok()
+}
+
+#[cfg(any(windows, test))]
 fn parse_env_shebang(args: Vec<String>) -> Option<Shebang> {
     let mut args = VecDeque::from(args);
     let interpreter = loop {
@@ -40,15 +67,11 @@ fn parse_env_shebang(args: Vec<String>) -> Option<Shebang> {
             break args.pop_front()?;
         }
         if let Some(value) = arg.strip_prefix("--split-string=") {
-            for token in value.split_whitespace().rev() {
-                args.push_front(token.to_owned());
-            }
+            push_env_split_tokens(&mut args, value)?;
             continue;
         }
         if let Some(value) = arg.strip_prefix("-S").filter(|value| !value.is_empty()) {
-            for token in value.split_whitespace().rev() {
-                args.push_front(token.to_owned());
-            }
+            push_env_split_tokens(&mut args, value)?;
             continue;
         }
         if matches!(
@@ -60,17 +83,26 @@ fn parse_env_shebang(args: Vec<String>) -> Option<Shebang> {
                 | "--null"
                 | "-v"
                 | "--debug"
-        ) || arg.starts_with("--unset=")
-            || arg.starts_with("--chdir=")
+        ) {
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("-u").or_else(|| arg.strip_prefix("-C")) {
+            if value.is_empty() {
+                args.pop_front();
+            }
+            continue;
+        }
+        if let Some(value) = arg
+            .strip_prefix("--unset")
+            .or_else(|| arg.strip_prefix("--chdir"))
         {
-            continue;
-        }
-        if matches!(arg.as_str(), "-u" | "--unset" | "-C" | "--chdir") {
-            args.pop_front();
-            continue;
-        }
-        if arg.starts_with("-u") || arg.starts_with("-C") {
-            continue;
+            if value.is_empty() {
+                args.pop_front();
+                continue;
+            }
+            if value.starts_with('=') {
+                continue;
+            }
         }
         if is_env_assignment(&arg) {
             continue;
@@ -82,6 +114,14 @@ fn parse_env_shebang(args: Vec<String>) -> Option<Shebang> {
         interpreter,
         args: args.into_iter().collect(),
     })
+}
+
+#[cfg(any(windows, test))]
+fn push_env_split_tokens(args: &mut VecDeque<String>, value: &str) -> Option<()> {
+    for token in split_shebang_args(value)?.into_iter().rev() {
+        args.push_front(token);
+    }
+    Some(())
 }
 
 #[cfg(any(windows, test))]
@@ -102,37 +142,67 @@ fn interpreter_name(interpreter: &str) -> &str {
         .expect("rsplit yields at least one item")
 }
 
+pub(crate) fn hook_command(hook_path: &Path) -> Result<Command, Git2Error> {
+    let mut file = File::open(hook_path)?;
+    let mut magic = [0u8; 2];
+    let is_native_executable = file.read(&mut magic)? == magic.len() && magic == *b"MZ";
+    let first_line = if is_native_executable {
+        String::new()
+    } else {
+        file.seek(SeekFrom::Start(0))?;
+        let mut reader = io::BufReader::new(file);
+        let mut first_line = String::new();
+        reader.read_line(&mut first_line)?;
+        first_line
+    };
+
+    git_hook_command(hook_path, &first_line, is_native_executable)
+}
+
 /// Build the command used to execute a git hook.
 ///
-/// On Windows, hooks without a shebang and `sh` hooks run through Git's POSIX
-/// shell and other shebang hooks run through the interpreter from the shebang.
-/// On Unix, shebang hooks are executed directly.
+/// On Windows, native executables run directly, hooks without a shebang and
+/// `sh` hooks run through Git's POSIX shell, and other shebang hooks run
+/// through the interpreter from the shebang. On Unix, shebang hooks are
+/// executed directly.
 #[cfg(windows)]
-pub(crate) fn git_hook_command(hook_path: &Path, first_line: &str) -> Command {
-    let Some(shebang) = parse_shebang(first_line) else {
-        return shell_hook_command(hook_path, &[]);
+fn git_hook_command(
+    hook_path: &Path,
+    first_line: &str,
+    is_native_executable: bool,
+) -> Result<Command, Git2Error> {
+    if is_native_executable {
+        return Ok(Command::new(hook_path));
+    }
+
+    let Some(shebang) = parse_shebang(first_line)? else {
+        return shell_hook_command(windows_shell(), hook_path, &[]);
     };
 
     if is_sh_interpreter(&shebang.interpreter) {
-        return shell_hook_command(hook_path, &shebang.args);
+        return shell_hook_command(windows_shell(), hook_path, &shebang.args);
     }
 
     let program = resolve_windows_interpreter(&shebang.interpreter)
-        .unwrap_or_else(|| PathBuf::from(&shebang.interpreter));
+        .ok_or_else(|| Git2Error::GitHookInterpreterNotFound(shebang.interpreter.clone()))?;
     let mut command = Command::new(program);
     command.args(&shebang.args);
     command.arg(hook_path);
-    command
+    Ok(command)
 }
 
 #[cfg(not(windows))]
-pub(crate) fn git_hook_command(hook_path: &Path, first_line: &str) -> Command {
-    if first_line.starts_with("#!") {
-        Command::new(hook_path)
+fn git_hook_command(
+    hook_path: &Path,
+    first_line: &str,
+    is_native_executable: bool,
+) -> Result<Command, Git2Error> {
+    if is_native_executable || first_line.starts_with("#!") {
+        Ok(Command::new(hook_path))
     } else {
         let mut command = Command::new("sh");
         command.arg(hook_path);
-        command
+        Ok(command)
     }
 }
 
@@ -143,15 +213,16 @@ fn is_sh_interpreter(interpreter: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn shell_hook_command(hook_path: &Path, args: &[String]) -> Command {
-    if let Some(sh) = windows_shell() {
-        let mut command = Command::new(sh);
-        command.args(args);
-        command.arg(hook_path);
-        return command;
-    }
-
-    Command::new(hook_path)
+fn shell_hook_command(
+    shell: Option<PathBuf>,
+    hook_path: &Path,
+    args: &[String],
+) -> Result<Command, Git2Error> {
+    let sh = shell.ok_or(Git2Error::GitHookShellNotFound)?;
+    let mut command = Command::new(sh);
+    command.args(args);
+    command.arg(hook_path);
+    Ok(command)
 }
 
 #[cfg(windows)]
@@ -162,7 +233,7 @@ fn resolve_windows_interpreter(interpreter: &str) -> Option<PathBuf> {
     }
 
     if let Some(posix_path) = interpreter.strip_prefix('/') {
-        if let Some(root) = git_install_root() {
+        if let Some(root) = discovered_git_root() {
             let relative = Path::new(posix_path);
             for candidate in [root.join(relative), root.join("usr").join(relative)] {
                 if let Some(found) = find_executable(&candidate) {
@@ -172,22 +243,16 @@ fn resolve_windows_interpreter(interpreter: &str) -> Option<PathBuf> {
         }
     }
 
-    if let Ok(found) = which::which(interpreter) {
-        return Some(found);
-    }
-
     let name = interpreter_name(interpreter);
     if let Ok(found) = which::which(name) {
         return Some(found);
     }
-
-    let root = git_install_root()?;
-    [
-        root.join("usr").join("bin").join(name),
-        root.join("bin").join(name),
-    ]
-    .into_iter()
-    .find_map(|candidate| find_executable(&candidate))
+    if name != interpreter {
+        if let Ok(found) = which::which(interpreter) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 #[cfg(windows)]
@@ -213,25 +278,47 @@ fn find_executable(path: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn git_install_root() -> Option<PathBuf> {
-    let git = which::which("git").ok()?;
-    git.parent()?.parent().map(Path::to_path_buf)
+fn git_install_root(git_executable: &Path) -> Option<PathBuf> {
+    git_executable.parent()?.parent().map(Path::to_path_buf)
+}
+
+#[cfg(windows)]
+static GIT_EXECUTABLE: Lazy<Option<PathBuf>> = Lazy::new(|| which::which("git").ok());
+
+#[cfg(windows)]
+fn discovered_git_root() -> Option<PathBuf> {
+    git_install_root(GIT_EXECUTABLE.as_deref()?)
+}
+
+#[cfg(windows)]
+fn find_in_git_install(root: &Path, name: &str) -> Option<PathBuf> {
+    [
+        root.join("usr").join("bin").join(name),
+        root.join("bin").join(name),
+    ]
+    .into_iter()
+    .find_map(|candidate| find_executable(&candidate))
+}
+
+#[cfg(windows)]
+// try find first on path, then try in git install root
+fn resolve_windows_shell(
+    sh_on_path: Option<PathBuf>,
+    git_executable: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(sh) = sh_on_path {
+        return Some(sh);
+    }
+
+    let root = git_install_root(git_executable?)?;
+    find_in_git_install(&root, "sh.exe")
 }
 
 /// Path to a POSIX shell on Windows, resolved once and reused across hooks.
 #[cfg(windows)]
 static WINDOWS_SHELL: Lazy<Option<PathBuf>> = Lazy::new(|| {
-    if let Ok(sh) = which::which("sh") {
-        return Some(sh);
-    }
-
-    let root = git_install_root()?;
-    [
-        root.join("usr").join("bin").join("sh.exe"),
-        root.join("bin").join("sh.exe"),
-    ]
-    .into_iter()
-    .find(|path| path.exists())
+    let sh_on_path = which::which("sh").ok();
+    resolve_windows_shell(sh_on_path, GIT_EXECUTABLE.as_deref())
 });
 
 #[cfg(windows)]
@@ -241,7 +328,14 @@ fn windows_shell() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod shebang_test {
-    use super::parse_shebang;
+    use super::{parse_shebang, Shebang};
+    use crate::git::error::Git2Error;
+
+    fn parse_line(line: &str) -> Shebang {
+        parse_shebang(line)
+            .expect("shebang line should be valid")
+            .expect("shebang should be present")
+    }
 
     #[test]
     fn parse_shebang_returns_none_without_shebang() {
@@ -249,10 +343,22 @@ mod shebang_test {
         let line = "echo hello\n";
 
         // Act
-        let shebang = parse_shebang(line);
+        let shebang = parse_shebang(line).expect("non-shebang line should not fail");
 
         // Assert
         assert!(shebang.is_none());
+    }
+
+    #[test]
+    fn parse_shebang_rejects_empty_shebang() {
+        // Act
+        let error = match parse_shebang("#!\n") {
+            Err(error) => error,
+            Ok(_) => panic!("empty shebang should fail"),
+        };
+
+        // Assert
+        assert!(matches!(error, Git2Error::GitHookInvalidShebang(_)));
     }
 
     #[test]
@@ -261,7 +367,7 @@ mod shebang_test {
         let line = "#!/usr/bin/python3 -u\n";
 
         // Act
-        let shebang = parse_shebang(line).expect("shebang should be parsed");
+        let shebang = parse_line(line);
 
         // Assert
         assert_eq!(shebang.interpreter, "/usr/bin/python3");
@@ -274,7 +380,7 @@ mod shebang_test {
         let line = "#!/usr/bin/env python3\n";
 
         // Act
-        let shebang = parse_shebang(line).expect("shebang should be parsed");
+        let shebang = parse_line(line);
 
         // Assert
         assert_eq!(shebang.interpreter, "python3");
@@ -287,7 +393,7 @@ mod shebang_test {
         let line = "#!/usr/bin/env -S python3 -u\n";
 
         // Act
-        let shebang = parse_shebang(line).expect("shebang should be parsed");
+        let shebang = parse_line(line);
 
         // Assert
         assert_eq!(shebang.interpreter, "python3");
@@ -300,7 +406,7 @@ mod shebang_test {
         let line = "#!/usr/bin/env -Spython3 -u\n";
 
         // Act
-        let shebang = parse_shebang(line).expect("shebang should be parsed");
+        let shebang = parse_line(line);
 
         // Assert
         assert_eq!(shebang.interpreter, "python3");
@@ -313,7 +419,33 @@ mod shebang_test {
         let line = "#!/usr/bin/env --split-string=python3 -u\n";
 
         // Act
-        let shebang = parse_shebang(line).expect("shebang should be parsed");
+        let shebang = parse_line(line);
+
+        // Assert
+        assert_eq!(shebang.interpreter, "python3");
+        assert_eq!(shebang.args, vec!["-u"]);
+    }
+
+    #[test]
+    fn parse_shebang_splits_quoted_env_program() {
+        // Arrange
+        let line = "#!/usr/bin/env -S \"python3\" -u \"some value\"\n";
+
+        // Act
+        let shebang = parse_line(line);
+
+        // Assert
+        assert_eq!(shebang.interpreter, "python3");
+        assert_eq!(shebang.args, vec!["-u", "some value"]);
+    }
+
+    #[test]
+    fn parse_shebang_splits_quoted_env_split_string() {
+        // Arrange
+        let line = "#!/usr/bin/env --split-string=\"python3 -u\"\n";
+
+        // Act
+        let shebang = parse_line(line);
 
         // Assert
         assert_eq!(shebang.interpreter, "python3");
@@ -326,7 +458,20 @@ mod shebang_test {
         let line = "#!/usr/bin/env -S -i -u FOO -C /tmp NAME=value python3 -u\n";
 
         // Act
-        let shebang = parse_shebang(line).expect("shebang should be parsed");
+        let shebang = parse_line(line);
+
+        // Assert
+        assert_eq!(shebang.interpreter, "python3");
+        assert_eq!(shebang.args, vec!["-u"]);
+    }
+
+    #[test]
+    fn parse_shebang_skips_attached_env_options() {
+        // Arrange
+        let line = "#!/usr/bin/env -uFOO -C/tmp --unset=BAR --chdir=/var python3 -u\n";
+
+        // Act
+        let shebang = parse_line(line);
 
         // Assert
         assert_eq!(shebang.interpreter, "python3");
@@ -339,7 +484,7 @@ mod shebang_test {
         let line = "#!/usr/bin/env -S -- python3 -u\n";
 
         // Act
-        let shebang = parse_shebang(line).expect("shebang should be parsed");
+        let shebang = parse_line(line);
 
         // Assert
         assert_eq!(shebang.interpreter, "python3");
@@ -349,6 +494,11 @@ mod shebang_test {
 
 #[cfg(all(test, windows))]
 mod windows_shell_test {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use super::resolve_windows_shell;
+
     #[test]
     fn windows_shell_is_resolved_from_git() {
         // Arrange
@@ -368,6 +518,50 @@ mod windows_shell_test {
             Some("sh.exe")
         );
     }
+
+    #[test]
+    fn path_shell_takes_priority() {
+        // Arrange
+        let shell = PathBuf::from("sh-from-path.exe");
+        let git = PathBuf::from("git-root").join("cmd").join("git.exe");
+
+        // Act
+        let resolved = resolve_windows_shell(Some(shell.clone()), Some(&git));
+
+        // Assert
+        assert_eq!(resolved, Some(shell));
+    }
+
+    #[test]
+    fn shell_falls_back_to_git_install_layout() {
+        for relative in [PathBuf::from("usr").join("bin"), PathBuf::from("bin")] {
+            // Arrange
+            let root = tempfile::tempdir().expect("temp dir should be created");
+            let git = root.path().join("cmd").join("git.exe");
+            fs::create_dir_all(git.parent().expect("git path should have a parent"))
+                .expect("cmd dir should be created");
+            fs::write(&git, "").expect("git stub should be written");
+            let expected = root.path().join(&relative).join("sh.exe");
+            fs::create_dir_all(expected.parent().expect("shell path should have a parent"))
+                .expect("shell dir should be created");
+            fs::write(&expected, "").expect("shell stub should be written");
+
+            // Act
+            let resolved = resolve_windows_shell(None, Some(&git));
+
+            // Assert
+            assert_eq!(resolved, Some(expected));
+        }
+    }
+
+    #[test]
+    fn shell_is_none_without_path_or_git() {
+        // Act
+        let resolved = resolve_windows_shell(None, None);
+
+        // Assert
+        assert_eq!(resolved, None);
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -375,7 +569,8 @@ mod hook_command_test {
     use std::ffi::OsStr;
     use std::path::Path;
 
-    use super::{git_hook_command, windows_shell};
+    use super::{git_hook_command, shell_hook_command, windows_shell};
+    use crate::git::error::Git2Error;
 
     #[test]
     fn no_shebang_runs_through_shell() {
@@ -383,7 +578,8 @@ mod hook_command_test {
         let expected = windows_shell().expect("sh should be resolvable via Git for Windows");
 
         // Act
-        let command = git_hook_command(Path::new("hook"), "echo hook\n");
+        let command = git_hook_command(Path::new("hook"), "echo hook\n", false)
+            .expect("command should be built");
 
         // Assert
         assert_eq!(Path::new(command.get_program()), expected.as_path());
@@ -399,7 +595,8 @@ mod hook_command_test {
         let expected = windows_shell().expect("sh should be resolvable via Git for Windows");
 
         // Act
-        let command = git_hook_command(Path::new("hook"), "#!/bin/sh -e\n");
+        let command = git_hook_command(Path::new("hook"), "#!/bin/sh -e\n", false)
+            .expect("command should be built");
 
         // Assert
         assert_eq!(Path::new(command.get_program()), expected.as_path());
@@ -415,7 +612,8 @@ mod hook_command_test {
         let first_line = "#!/bin/bash\n";
 
         // Act
-        let command = git_hook_command(Path::new("hook"), first_line);
+        let command = git_hook_command(Path::new("hook"), first_line, false)
+            .expect("command should be built");
 
         // Assert
         let program = command.get_program().to_string_lossy();
@@ -435,7 +633,8 @@ mod hook_command_test {
         let first_line = "#!/usr/bin/env cmd.exe /c\n";
 
         // Act
-        let command = git_hook_command(Path::new("hook"), first_line);
+        let command = git_hook_command(Path::new("hook"), first_line, false)
+            .expect("command should be built");
 
         // Assert
         let program = command.get_program().to_string_lossy();
@@ -447,5 +646,52 @@ mod hook_command_test {
             command.get_args().collect::<Vec<_>>(),
             vec![OsStr::new("/c"), OsStr::new("hook")]
         );
+    }
+
+    #[test]
+    fn native_executable_runs_directly() {
+        // Arrange
+        let hook = Path::new("hook");
+
+        // Act
+        let command = git_hook_command(hook, "", true).expect("executable command should be built");
+
+        // Assert
+        assert_eq!(Path::new(command.get_program()), hook);
+        assert!(command.get_args().next().is_none());
+    }
+
+    #[test]
+    fn missing_shell_returns_actionable_error() {
+        // Act
+        let result = shell_hook_command(None, Path::new("hook"), &[]);
+
+        // Assert
+        assert!(matches!(result, Err(Git2Error::GitHookShellNotFound)));
+        let message = Git2Error::GitHookShellNotFound.to_string();
+        assert!(message.contains("Git for Windows"));
+        assert!(message.contains("sh.exe"));
+    }
+
+    #[test]
+    fn missing_interpreter_returns_actionable_error() {
+        // Act
+        let result = git_hook_command(
+            Path::new("hook"),
+            "#!/usr/bin/env missing-interpreter-for-test\n",
+            false,
+        );
+
+        // Assert
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!("missing interpreter should fail"),
+        };
+        assert!(matches!(
+            error,
+            Git2Error::GitHookInterpreterNotFound(ref interpreter)
+                if interpreter == "missing-interpreter-for-test"
+        ));
+        assert!(error.to_string().contains("missing-interpreter-for-test"));
     }
 }

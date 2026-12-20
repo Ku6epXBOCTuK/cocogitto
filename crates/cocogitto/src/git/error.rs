@@ -26,6 +26,9 @@ pub enum Git2Error {
     CommitterNotFound,
     TagError(TagError),
     GitHookNonZeroExit(i32),
+    GitHookShellNotFound,
+    GitHookInvalidShebang(String),
+    GitHookInterpreterNotFound(String),
     InvalidCommitRangePattern(String),
     SshProgramError(String),
     SshError(String),
@@ -140,6 +143,17 @@ impl Display for Git2Error {
             Git2Error::GitHookNonZeroExit(status) => {
                 writeln!(f, "commit hook failed with exit code {status}")
             }
+            Git2Error::GitHookShellNotFound => writeln!(
+                f,
+                "no POSIX shell found to run git hooks: install Git for Windows or add sh.exe to PATH"
+            ),
+            Git2Error::GitHookInvalidShebang(line) => {
+                writeln!(f, "invalid git hook shebang: `{line}`")
+            }
+            Git2Error::GitHookInterpreterNotFound(interpreter) => writeln!(
+                f,
+                "git hook interpreter `{interpreter}` not found: install it or add it to PATH"
+            ),
             Git2Error::InvalidCommitRangePattern(pattern) => {
                 writeln!(f, "invalid commit range pattern: `{pattern}`")
             }

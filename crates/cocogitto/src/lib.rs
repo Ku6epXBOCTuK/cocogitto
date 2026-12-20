@@ -1,6 +1,4 @@
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
@@ -181,12 +179,7 @@ impl CocoGitto {
         };
 
         if hook_path.exists() {
-            let file = File::open(&hook_path)?;
-            let mut reader = io::BufReader::new(file);
-            let mut first_line = String::new();
-            reader.read_line(&mut first_line)?;
-
-            let mut command = shebang::git_hook_command(&hook_path, &first_line);
+            let mut command = shebang::hook_command(&hook_path)?;
 
             let status = command
                 .args(&args)
