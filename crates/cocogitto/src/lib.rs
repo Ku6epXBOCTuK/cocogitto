@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::OnceLock;
 
 use anyhow::Result;
@@ -25,11 +24,11 @@ pub mod command;
 pub mod conventional;
 pub mod error;
 pub mod git;
+mod git_hook;
 pub mod hook;
 pub mod log;
 /// Settings module containing configuration structures and functions for Cocogitto
 pub mod settings;
-mod shebang;
 pub mod target;
 
 pub const DEFAULT_CONFIG_PATH: &str = "cog.toml";
@@ -179,15 +178,7 @@ impl CocoGitto {
         };
 
         if hook_path.exists() {
-            let mut command = shebang::hook_command(&hook_path)?;
-
-            let status = command
-                .args(&args)
-                .stdout(Stdio::inherit())
-                .stdin(Stdio::inherit())
-                .stderr(Stdio::inherit())
-                .output()?
-                .status;
+            let status = git_hook::run_hook(&hook_path, &args)?;
 
             if !status.success() {
                 return Err(Git2Error::GitHookNonZeroExit(status.code().unwrap_or(1)));

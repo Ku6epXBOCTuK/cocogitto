@@ -1,11 +1,20 @@
+//! Run git hooks on Windows, where the kernel cannot execute scripts by shebang.
+//!
+//! A hook runs directly when it is a native executable. Otherwise its interpreter
+//! is parsed from `#!` (including `env` options), or the hook runs through the
+//! POSIX shell shipped with Git for Windows.
+
 #[cfg(any(windows, test))]
 use std::collections::VecDeque;
+#[cfg(windows)]
 use std::fs::File;
-use std::io::{self, BufRead, Read, Seek, SeekFrom};
+use std::io;
+#[cfg(windows)]
+use std::io::{BufRead, Read, Seek, SeekFrom};
 use std::path::Path;
 #[cfg(windows)]
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 
 #[cfg(windows)]
 use once_cell::sync::Lazy;
@@ -61,6 +70,8 @@ fn split_shebang_args(value: &str) -> Option<Vec<String>> {
 #[cfg(any(windows, test))]
 fn parse_env_shebang(args: Vec<String>) -> Option<Shebang> {
     let mut args = VecDeque::from(args);
+    // env accepts options and assignments before the program; skip them so the
+    // program and its arguments can be run without env on Windows.
     let interpreter = loop {
         let arg = args.pop_front()?;
         if arg == "--" {
@@ -74,15 +85,14 @@ fn parse_env_shebang(args: Vec<String>) -> Option<Shebang> {
             push_env_split_tokens(&mut args, value)?;
             continue;
         }
+        if arg == "-S" || arg == "--split-string" {
+            let value = args.pop_front()?;
+            push_env_split_tokens(&mut args, &value)?;
+            continue;
+        }
         if matches!(
             arg.as_str(),
-            "-S" | "--split-string"
-                | "-i"
-                | "--ignore-environment"
-                | "-0"
-                | "--null"
-                | "-v"
-                | "--debug"
+            "-i" | "--ignore-environment" | "-0" | "--null" | "-v" | "--debug"
         ) {
             continue;
         }
@@ -142,8 +152,10 @@ fn interpreter_name(interpreter: &str) -> &str {
         .expect("rsplit yields at least one item")
 }
 
-pub(crate) fn hook_command(hook_path: &Path) -> Result<Command, Git2Error> {
+#[cfg(windows)]
+fn read_hook_header(hook_path: &Path) -> io::Result<(String, bool)> {
     let mut file = File::open(hook_path)?;
+    // MZ marks a native Windows executable; it must run directly, not by a script interpreter.
     let mut magic = [0u8; 2];
     let is_native_executable = file.read(&mut magic)? == magic.len() && magic == *b"MZ";
     let first_line = if is_native_executable {
@@ -156,15 +168,52 @@ pub(crate) fn hook_command(hook_path: &Path) -> Result<Command, Git2Error> {
         first_line
     };
 
+    Ok((first_line, is_native_executable))
+}
+
+#[cfg(windows)]
+fn hook_command(hook_path: &Path) -> Result<Command, Git2Error> {
+    let (first_line, is_native_executable) =
+        read_hook_header(hook_path).map_err(|error| hook_spawn_error(hook_path, error))?;
+
     git_hook_command(hook_path, &first_line, is_native_executable)
 }
 
-/// Build the command used to execute a git hook.
-///
-/// On Windows, native executables run directly, hooks without a shebang and
-/// `sh` hooks run through Git's POSIX shell, and other shebang hooks run
-/// through the interpreter from the shebang. On Unix, shebang hooks are
-/// executed directly.
+pub(crate) fn run_hook(hook_path: &Path, args: &[String]) -> Result<ExitStatus, Git2Error> {
+    #[cfg(windows)]
+    {
+        run_hook_command(hook_command(hook_path)?, args)
+            .map_err(|error| hook_spawn_error(hook_path, error))
+    }
+
+    #[cfg(not(windows))]
+    {
+        match run_hook_command(Command::new(hook_path), args) {
+            // The kernel returns ENOEXEC for a script without a shebang; run it through sh.
+            Err(error) if error.raw_os_error() == Some(ENOEXEC) => {
+                let mut command = Command::new("/bin/sh");
+                command.arg(hook_path);
+                run_hook_command(command, args).map_err(|error| hook_spawn_error(hook_path, error))
+            }
+            result => result.map_err(|error| hook_spawn_error(hook_path, error)),
+        }
+    }
+}
+
+fn hook_spawn_error(hook_path: &Path, error: io::Error) -> Git2Error {
+    Git2Error::GitHookSpawnFailed {
+        path: hook_path.to_path_buf(),
+        err: error,
+    }
+}
+
+#[cfg(not(windows))]
+const ENOEXEC: i32 = 8;
+
+fn run_hook_command(mut command: Command, args: &[String]) -> io::Result<ExitStatus> {
+    command.args(args).status()
+}
+
 #[cfg(windows)]
 fn git_hook_command(
     hook_path: &Path,
@@ -183,27 +232,12 @@ fn git_hook_command(
         return shell_hook_command(windows_shell(), hook_path, &shebang.args);
     }
 
-    let program = resolve_windows_interpreter(&shebang.interpreter)
+    let program = resolve_windows_interpreter(&shebang.interpreter, GIT_ROOT.as_deref())
         .ok_or_else(|| Git2Error::GitHookInterpreterNotFound(shebang.interpreter.clone()))?;
     let mut command = Command::new(program);
     command.args(&shebang.args);
     command.arg(hook_path);
     Ok(command)
-}
-
-#[cfg(not(windows))]
-fn git_hook_command(
-    hook_path: &Path,
-    first_line: &str,
-    is_native_executable: bool,
-) -> Result<Command, Git2Error> {
-    if is_native_executable || first_line.starts_with("#!") {
-        Ok(Command::new(hook_path))
-    } else {
-        let mut command = Command::new("sh");
-        command.arg(hook_path);
-        Ok(command)
-    }
 }
 
 #[cfg(windows)]
@@ -226,24 +260,37 @@ fn shell_hook_command(
 }
 
 #[cfg(windows)]
-fn resolve_windows_interpreter(interpreter: &str) -> Option<PathBuf> {
+fn resolve_windows_interpreter(interpreter: &str, git_root: Option<&Path>) -> Option<PathBuf> {
     let path = Path::new(interpreter);
     if path.is_absolute() && path.is_file() {
         return Some(path.to_path_buf());
     }
 
+    // Shebangs use POSIX paths such as /bin/bash that do not exist on Windows;
+    // look for them under the Git for Windows installation root.
     if let Some(posix_path) = interpreter.strip_prefix('/') {
-        if let Some(root) = discovered_git_root() {
+        if let Some(root) = git_root {
             let relative = Path::new(posix_path);
-            for candidate in [root.join(relative), root.join("usr").join(relative)] {
-                if let Some(found) = find_executable(&candidate) {
-                    return Some(found);
-                }
+            if let Some(found) =
+                find_in_git_install([root.join(relative), root.join("usr").join(relative)])
+            {
+                return Some(found);
             }
         }
     }
 
     let name = interpreter_name(interpreter);
+    if name == interpreter {
+        if let Some(root) = git_root {
+            if let Some(found) = find_in_git_install([
+                root.join("usr").join("bin").join(name),
+                root.join("bin").join(name),
+                root.join("mingw64").join("bin").join(name),
+            ]) {
+                return Some(found);
+            }
+        }
+    }
     if let Ok(found) = which::which(name) {
         return Some(found);
     }
@@ -283,42 +330,35 @@ fn git_install_root(git_executable: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-static GIT_EXECUTABLE: Lazy<Option<PathBuf>> = Lazy::new(|| which::which("git").ok());
+static GIT_ROOT: Lazy<Option<PathBuf>> = Lazy::new(|| {
+    let git = which::which("git").ok()?;
+    git_install_root(&git)
+});
 
 #[cfg(windows)]
-fn discovered_git_root() -> Option<PathBuf> {
-    git_install_root(GIT_EXECUTABLE.as_deref()?)
+fn find_in_git_install(candidates: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    candidates
+        .into_iter()
+        .find_map(|candidate| find_executable(&candidate))
 }
 
 #[cfg(windows)]
-fn find_in_git_install(root: &Path, name: &str) -> Option<PathBuf> {
-    [
-        root.join("usr").join("bin").join(name),
-        root.join("bin").join(name),
-    ]
-    .into_iter()
-    .find_map(|candidate| find_executable(&candidate))
-}
-
-#[cfg(windows)]
-// try find first on path, then try in git install root
-fn resolve_windows_shell(
-    sh_on_path: Option<PathBuf>,
-    git_executable: Option<&Path>,
-) -> Option<PathBuf> {
+fn resolve_windows_shell(sh_on_path: Option<PathBuf>, git_root: Option<&Path>) -> Option<PathBuf> {
     if let Some(sh) = sh_on_path {
         return Some(sh);
     }
 
-    let root = git_install_root(git_executable?)?;
-    find_in_git_install(&root, "sh.exe")
+    let root = git_root?;
+    find_in_git_install([
+        root.join("usr").join("bin").join("sh.exe"),
+        root.join("bin").join("sh.exe"),
+    ])
 }
 
-/// Path to a POSIX shell on Windows, resolved once and reused across hooks.
 #[cfg(windows)]
 static WINDOWS_SHELL: Lazy<Option<PathBuf>> = Lazy::new(|| {
     let sh_on_path = which::which("sh").ok();
-    resolve_windows_shell(sh_on_path, GIT_EXECUTABLE.as_deref())
+    resolve_windows_shell(sh_on_path, GIT_ROOT.as_deref())
 });
 
 #[cfg(windows)]
@@ -327,7 +367,7 @@ fn windows_shell() -> Option<PathBuf> {
 }
 
 #[cfg(test)]
-mod shebang_test {
+mod git_hook_test {
     use super::{parse_shebang, Shebang};
     use crate::git::error::Git2Error;
 
@@ -453,6 +493,71 @@ mod shebang_test {
     }
 
     #[test]
+    fn parse_shebang_splits_separate_env_split_string() {
+        // Arrange
+        let line = "#!/usr/bin/env -S \"python3 -u\"\n";
+
+        // Act
+        let shebang = parse_line(line);
+
+        // Assert
+        assert_eq!(shebang.interpreter, "python3");
+        assert_eq!(shebang.args, vec!["-u"]);
+    }
+
+    #[test]
+    fn parse_shebang_splits_separate_long_env_split_string() {
+        // Arrange
+        let line = "#!/usr/bin/env --split-string \"python3 -u\"\n";
+
+        // Act
+        let shebang = parse_line(line);
+
+        // Assert
+        assert_eq!(shebang.interpreter, "python3");
+        assert_eq!(shebang.args, vec!["-u"]);
+    }
+
+    #[test]
+    fn missing_hook_reports_hook_path() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("temp dir should be created");
+        let hook = dir.path().join("pre-commit");
+
+        // Act
+        let error = super::run_hook(&hook, &[]).expect_err("missing hook should fail");
+
+        // Assert
+        assert!(matches!(
+            &error,
+            Git2Error::GitHookSpawnFailed { path, .. } if path == &hook
+        ));
+        assert!(error.to_string().contains("pre-commit"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hook_without_shebang_falls_back_to_sh() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Arrange
+        let dir = tempfile::tempdir().expect("temp dir should be created");
+        let hook = dir.path().join("pre-commit");
+        std::fs::write(&hook, "test \"$1\" = passed\n").expect("hook should be written");
+        let mut permissions = std::fs::metadata(&hook)
+            .expect("hook metadata should be read")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&hook, permissions).expect("hook should be executable");
+
+        // Act
+        let status = super::run_hook(&hook, &["passed".to_owned()]).expect("hook should run");
+
+        // Assert
+        assert!(status.success());
+    }
+
+    #[test]
     fn parse_shebang_skips_env_options_and_assignments() {
         // Arrange
         let line = "#!/usr/bin/env -S -i -u FOO -C /tmp NAME=value python3 -u\n";
@@ -497,10 +602,10 @@ mod windows_shell_test {
     use std::fs;
     use std::path::PathBuf;
 
-    use super::resolve_windows_shell;
+    use super::{git_install_root, resolve_windows_interpreter, resolve_windows_shell};
 
     #[test]
-    fn windows_shell_is_resolved_from_git() {
+    fn windows_shell_is_resolvable() {
         // Arrange
         let sh = super::windows_shell();
 
@@ -523,10 +628,9 @@ mod windows_shell_test {
     fn path_shell_takes_priority() {
         // Arrange
         let shell = PathBuf::from("sh-from-path.exe");
-        let git = PathBuf::from("git-root").join("cmd").join("git.exe");
 
         // Act
-        let resolved = resolve_windows_shell(Some(shell.clone()), Some(&git));
+        let resolved = resolve_windows_shell(Some(shell.clone()), None);
 
         // Assert
         assert_eq!(resolved, Some(shell));
@@ -537,17 +641,13 @@ mod windows_shell_test {
         for relative in [PathBuf::from("usr").join("bin"), PathBuf::from("bin")] {
             // Arrange
             let root = tempfile::tempdir().expect("temp dir should be created");
-            let git = root.path().join("cmd").join("git.exe");
-            fs::create_dir_all(git.parent().expect("git path should have a parent"))
-                .expect("cmd dir should be created");
-            fs::write(&git, "").expect("git stub should be written");
             let expected = root.path().join(&relative).join("sh.exe");
             fs::create_dir_all(expected.parent().expect("shell path should have a parent"))
                 .expect("shell dir should be created");
             fs::write(&expected, "").expect("shell stub should be written");
 
             // Act
-            let resolved = resolve_windows_shell(None, Some(&git));
+            let resolved = resolve_windows_shell(None, Some(root.path()));
 
             // Assert
             assert_eq!(resolved, Some(expected));
@@ -555,7 +655,45 @@ mod windows_shell_test {
     }
 
     #[test]
-    fn shell_is_none_without_path_or_git() {
+    fn bare_interpreter_resolves_from_git_install_layout() {
+        for relative in [
+            PathBuf::from("usr").join("bin"),
+            PathBuf::from("bin"),
+            PathBuf::from("mingw64").join("bin"),
+        ] {
+            // Arrange
+            let root = tempfile::tempdir().expect("temp dir should be created");
+            let expected = root.path().join(&relative).join("bash.exe");
+            fs::create_dir_all(
+                expected
+                    .parent()
+                    .expect("interpreter path should have a parent"),
+            )
+            .expect("interpreter dir should be created");
+            fs::write(&expected, "").expect("interpreter stub should be written");
+
+            // Act
+            let resolved = resolve_windows_interpreter("bash", Some(root.path()));
+
+            // Assert
+            assert_eq!(resolved, Some(expected));
+        }
+    }
+
+    #[test]
+    fn git_root_is_two_levels_above_git_executable() {
+        // Arrange
+        let git = PathBuf::from("git-root").join("cmd").join("git.exe");
+
+        // Act
+        let root = git_install_root(&git);
+
+        // Assert
+        assert_eq!(root, Some(PathBuf::from("git-root")));
+    }
+
+    #[test]
+    fn shell_is_none_without_path_or_git_root() {
         // Act
         let resolved = resolve_windows_shell(None, None);
 

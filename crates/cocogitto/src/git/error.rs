@@ -2,6 +2,7 @@ use crate::git::status::Statuses;
 use colored::Colorize;
 use serde::de::StdError;
 use std::fmt::{Display, Formatter};
+use std::path::PathBuf;
 use std::{fmt, io};
 
 #[derive(Debug)]
@@ -29,6 +30,10 @@ pub enum Git2Error {
     GitHookShellNotFound,
     GitHookInvalidShebang(String),
     GitHookInterpreterNotFound(String),
+    GitHookSpawnFailed {
+        path: PathBuf,
+        err: io::Error,
+    },
     InvalidCommitRangePattern(String),
     SshProgramError(String),
     SshError(String),
@@ -154,6 +159,10 @@ impl Display for Git2Error {
                 f,
                 "git hook interpreter `{interpreter}` not found: install it or add it to PATH"
             ),
+            Git2Error::GitHookSpawnFailed { path, err } => {
+                writeln!(f, "failed to run git hook `{}`", path.display())?;
+                writeln!(f, "\tcause: {err}")
+            }
             Git2Error::InvalidCommitRangePattern(pattern) => {
                 writeln!(f, "invalid commit range pattern: `{pattern}`")
             }
